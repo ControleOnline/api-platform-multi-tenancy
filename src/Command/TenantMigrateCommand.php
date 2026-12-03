@@ -13,6 +13,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 #[AsCommand(
@@ -44,6 +45,44 @@ final class TenantMigrateCommand extends DefaultCommand
             ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Executar a migração como uma simulação.')
             ->addOption('query-time', null, InputOption::VALUE_NONE, 'Medir o tempo de todas as consultas individualmente.')
             ->addOption('allow-no-migration', null, InputOption::VALUE_NONE, 'Não lançar uma exceção quando nenhuma alteração for detectada.');
+    }
+
+    /**
+     * Without --domain every tenant database is migrated in its own process: in a single process
+     * Doctrine reuses the migration instances, so after the first tenant the next ones failed with
+     * "The migration is frozen and cannot be edited anymore" (app-community#1801).
+     */
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        if ($input->getOption('domain')) {
+            return parent::execute($input, $output);
+        }
+        $application = $this->getApplication();
+        $projectDir = $application && method_exists($application, 'getKernel')
+            ? $application->getKernel()->getProjectDir()
+            : (string) getcwd();
+        $exitCode = Command::SUCCESS;
+        foreach ($this->databaseSwitchService->getAllTenantDomains() as $tenant) {
+            $command = [PHP_BINARY, $projectDir . '/bin/console', 'tenant:migrations:migrate', '--domain=' . $tenant['app_host'], '--no-interaction'];
+            $version = (string) ($input->getArgument('version') ?: '');
+            if ($version !== '') {
+                $command[] = $version;
+            }
+            foreach (['dry-run', 'query-time', 'allow-no-migration'] as $flag) {
+                if ($input->getOption($flag)) {
+                    $command[] = '--' . $flag;
+                }
+            }
+            $process = new Process($command, $projectDir, null, null, 1800);
+            $process->run(static function (string $type, string $buffer) use ($output): void {
+                $output->write($buffer);
+            });
+            if (!$process->isSuccessful()) {
+                $exitCode = Command::FAILURE;
+            }
+        }
+
+        return $exitCode;
     }
 
     protected function runCommand(): int
