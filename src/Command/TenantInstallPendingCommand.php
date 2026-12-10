@@ -118,6 +118,8 @@ final class TenantInstallPendingCommand extends Command
             ['tenancies', 'monitor_frequency', 'INT UNSIGNED NOT NULL DEFAULT 1'],
             ['servers', 'health_uri', 'VARCHAR(2048) DEFAULT NULL'],
             ['servers', 'monitor_frequency', 'INT UNSIGNED NOT NULL DEFAULT 1'],
+            ['tenancies', 'monitor_type', 'VARCHAR(32) DEFAULT NULL'],
+            ['servers', 'monitor_type', 'VARCHAR(32) DEFAULT NULL'],
         ];
         foreach ($columns as [$table, $column, $definition]) {
             if ($this->tableExists($table) && !$this->columnExists($column, $table)) {
