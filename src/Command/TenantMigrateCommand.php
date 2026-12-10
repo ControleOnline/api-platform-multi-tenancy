@@ -44,7 +44,8 @@ final class TenantMigrateCommand extends DefaultCommand
             ->addArgument('version', InputArgument::OPTIONAL, 'O número da versão (AAAAMMDDHHMMSS) ou alias (first, prev, next, latest) para migrar.', 'latest')
             ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Executar a migração como uma simulação.')
             ->addOption('query-time', null, InputOption::VALUE_NONE, 'Medir o tempo de todas as consultas individualmente.')
-            ->addOption('allow-no-migration', null, InputOption::VALUE_NONE, 'Não lançar uma exceção quando nenhuma alteração for detectada.');
+            ->addOption('allow-no-migration', null, InputOption::VALUE_NONE, 'Não lançar uma exceção quando nenhuma alteração for detectada.')
+            ->addOption('required-domain', null, InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Domínio cujo banco precisa migrar. Quando informado, a falha de outro tenant vira aviso e não falha o comando.');
     }
 
     /**
@@ -62,6 +63,17 @@ final class TenantMigrateCommand extends DefaultCommand
             ? $application->getKernel()->getProjectDir()
             : (string) getcwd();
         $exitCode = Command::SUCCESS;
+        $requiredDomains = array_values(array_filter(array_map('trim', (array) $input->getOption('required-domain'))));
+        $requiredServers = [];
+        if ($requiredDomains !== []) {
+            $requiredServers = $this->databaseSwitchService->getServerIdsForDomains($requiredDomains);
+            if (count($requiredServers) !== count(array_unique($requiredDomains))) {
+                $output->writeln(sprintf('<error>[tenant:migrations:migrate] Domínio obrigatório não cadastrado: %s</error>', implode(', ', array_diff($requiredDomains, array_keys($requiredServers)))));
+
+                return Command::FAILURE;
+            }
+        }
+        $warnings = [];
         foreach ($this->databaseSwitchService->getAllTenantDomains() as $tenant) {
             $command = [PHP_BINARY, $projectDir . '/bin/console', 'tenant:migrations:migrate', '--domain=' . $tenant['app_host'], '--no-interaction'];
             $version = (string) ($input->getArgument('version') ?: '');
@@ -77,9 +89,19 @@ final class TenantMigrateCommand extends DefaultCommand
             $process->run(static function (string $type, string $buffer) use ($output): void {
                 $output->write($buffer);
             });
-            if (!$process->isSuccessful()) {
-                $exitCode = Command::FAILURE;
+            if ($process->isSuccessful()) {
+                continue;
             }
+            // Without --required-domain every failure is fatal (previous behaviour).
+            if ($requiredServers === [] || in_array((int) $tenant['server_id'], $requiredServers, true)) {
+                $exitCode = Command::FAILURE;
+                continue;
+            }
+            $warnings[] = sprintf('%s (server %d, exit %d)', $tenant['app_host'], (int) $tenant['server_id'], (int) $process->getExitCode());
+        }
+
+        foreach ($warnings as $warning) {
+            $output->writeln(sprintf('<comment>[tenant:migrations:migrate] AVISO: a migração do tenant %s falhou; não é obrigatório, o comando continua.</comment>', $warning));
         }
 
         return $exitCode;
