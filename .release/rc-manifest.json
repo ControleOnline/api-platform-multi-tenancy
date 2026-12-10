@@ -1,15 +1,15 @@
 {
-  "version": "1.0.7",
+  "version": "1.0.8",
   "rc": 1,
-  "branch": "rc/1.0.7-rc.1",
-  "baseMaster": "af2c70561d11ca5b9f5338e5ef4b9093a2868453",
-  "baseTag": "v1.0.6",
+  "branch": "rc/1.0.8-rc.1",
+  "baseMaster": "aeca7e0a86f1e9c8a6bf960f839bb7137bfbab41",
+  "baseTag": "v1.0.7",
   "tasks": [
-    30
+    33
   ],
   "taskRepository": "ControleOnline/api-platform-multi-tenancy",
   "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-multi-tenancy": "694ac37c0394c5879c5f856243e9fcaea98a1235"
+    "ControleOnline/api-platform-multi-tenancy": "bd08e4a77feb8d0caf88c0af9bf9d7c4d870414a"
   }
 }
