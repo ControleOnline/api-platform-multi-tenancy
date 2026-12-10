@@ -49,6 +49,7 @@ final class TenantInstallPendingCommand extends Command
         try {
             $this->databaseSwitchService->switchBackToOriginalDatabase();
             $this->ensureInstallColumns();
+            $this->ensureMonitorColumns();
 
             if ((bool) $input->getOption('ensure-schema-only')) {
                 $output->writeln('[tenant:install:pending] schema ok');
@@ -106,7 +107,37 @@ final class TenantInstallPendingCommand extends Command
         }
     }
 
-    private function columnExists(string $columnName): bool
+    /**
+     * Monitor columns in the registry (read by the C3PO monitor). The registry is not
+     * migrated by tenant:migrations:migrate, so they are ensured here like installation_status.
+     */
+    private function ensureMonitorColumns(): void
+    {
+        $columns = [
+            ['tenancies', 'monitored', 'TINYINT(1) NOT NULL DEFAULT 1'],
+            ['tenancies', 'monitor_frequency', 'INT UNSIGNED NOT NULL DEFAULT 1'],
+            ['servers', 'health_uri', 'VARCHAR(2048) DEFAULT NULL'],
+            ['servers', 'monitor_frequency', 'INT UNSIGNED NOT NULL DEFAULT 1'],
+        ];
+        foreach ($columns as [$table, $column, $definition]) {
+            if ($this->tableExists($table) && !$this->columnExists($column, $table)) {
+                $this->connection->executeStatement(sprintf('ALTER TABLE `%s` ADD `%s` %s', $table, $column, $definition));
+            }
+        }
+    }
+
+    private function tableExists(string $tableName): bool
+    {
+        return (int) $this->connection->fetchOne(
+            'SELECT COUNT(*)
+             FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = DATABASE()
+               AND TABLE_NAME = ?',
+            [$tableName]
+        ) > 0;
+    }
+
+    private function columnExists(string $columnName, string $tableName = 'tenancies'): bool
     {
         return (int) $this->connection->fetchOne(
             'SELECT COUNT(*)
@@ -114,7 +145,7 @@ final class TenantInstallPendingCommand extends Command
              WHERE TABLE_SCHEMA = DATABASE()
                AND TABLE_NAME = ?
                AND COLUMN_NAME = ?',
-            ['tenancies', $columnName]
+            [$tableName, $columnName]
         ) > 0;
     }
 
