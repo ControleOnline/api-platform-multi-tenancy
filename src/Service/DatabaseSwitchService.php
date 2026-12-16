@@ -22,7 +22,7 @@ use Doctrine\DBAL\Platforms\MySqlPlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Types\Type;
 use InvalidArgumentException;
-use RuntimeException;
+use ControleOnline\Exception\TenantNotFoundException;
 
 class DatabaseSwitchService
 {
@@ -57,7 +57,7 @@ class DatabaseSwitchService
         $dbData = $this->getDbData($domain);
 
         if (!$dbData) {
-            throw new RuntimeException(sprintf('Tenant "%s" not found.', $domain));
+            throw new TenantNotFoundException((string) $domain);
         }
 
         $this->switchDatabase($dbData);
