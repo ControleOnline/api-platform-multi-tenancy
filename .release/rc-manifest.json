@@ -1,0 +1,14 @@
+{
+  "version": "1.0.11",
+  "rc": 1,
+  "branch": "rc/1.0.11-rc.1",
+  "baseMaster": "445c3a61b9952aa37e287584da93cdd56dc43075",
+  "baseTag": "v1.0.10",
+  "tasks": [
+    42
+  ],
+  "frozen": true,
+  "repositories": {
+    "ControleOnline/api-platform-multi-tenancy": "167c30fcb237797ced1d5dfa070758b3e6cf4a60"
+  }
+}

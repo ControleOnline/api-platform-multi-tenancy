@@ -22,7 +22,7 @@ use Doctrine\DBAL\Platforms\MySqlPlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Types\Type;
 use InvalidArgumentException;
-use RuntimeException;
+use ControleOnline\Exception\TenantNotFoundException;
 
 class DatabaseSwitchService
 {
@@ -57,7 +57,7 @@ class DatabaseSwitchService
         $dbData = $this->getDbData($domain);
 
         if (!$dbData) {
-            throw new RuntimeException(sprintf('Tenant "%s" not found.', $domain));
+            throw new TenantNotFoundException((string) $domain);
         }
 
         $this->switchDatabase($dbData);
@@ -168,12 +168,36 @@ class DatabaseSwitchService
         $this->switchBackToOriginalDatabase();
 
         return $this->connection->executeQuery(
-            'SELECT MIN(`id`) AS `tenant_id`, MIN(`app_host`) AS `app_host`
+            'SELECT MIN(`id`) AS `tenant_id`, MIN(`app_host`) AS `app_host`, `server_id`
              FROM `tenancies`
              WHERE TRIM(COALESCE(`app_host`, "")) <> ""
              GROUP BY `server_id`
              ORDER BY MIN(`id`) ASC'
         )->fetchAllAssociative();
+    }
+
+    /**
+     * Server of each registered domain, keyed by domain (unknown domains are absent).
+     *
+     * @param list<string> $domains
+     * @return array<string, int>
+     */
+    public function getServerIdsForDomains(array $domains): array
+    {
+        $this->switchBackToOriginalDatabase();
+
+        $rows = $this->connection->executeQuery(
+            'SELECT `app_host`, `server_id` FROM `tenancies` WHERE `app_host` IN (?) AND `server_id` IS NOT NULL',
+            [$domains],
+            [\Doctrine\DBAL\ArrayParameterType::STRING]
+        )->fetchAllAssociative();
+
+        $servers = [];
+        foreach ($rows as $row) {
+            $servers[(string) $row['app_host']] = (int) $row['server_id'];
+        }
+
+        return $servers;
     }
 
     /**
