@@ -57,7 +57,7 @@ class DatabaseSwitchService
         $dbData = $this->getDbData($domain);
 
         if (!$dbData) {
-            throw new TenantNotFoundException((string) $domain);
+            throw TenantNotFoundException::forDomain((string) $domain);
         }
 
         $this->switchDatabase($dbData);
