@@ -4,7 +4,10 @@ namespace ControleOnline\Command;
 
 use ControleOnline\Service\DatabaseSwitchService;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\ParameterType;
+use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\ArrayInput;
@@ -13,6 +16,17 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Lock\LockFactory;
 
+/**
+ * Canonical trigger in production: central `cron_jobs` entry running
+ * `tenant:install:pending --limit=3` through `app:cron:run` every minute.
+ * There is no Symfony Scheduler provider for this command on purpose (no
+ * `messenger:consume scheduler_*` worker runs in production).
+ *
+ * Registry grants: SELECT + UPDATE on `tenancies` are required to install
+ * tenants; ALTER on `tenancies`/`servers` is optional and only used to
+ * self-heal missing columns. Without ALTER the command logs the exact DDL to
+ * run with a privileged user and keeps going.
+ */
 #[AsCommand(
     name: 'tenant:install:pending',
     description: 'Instala tenants pendentes registrados na tabela master tenancies.',
@@ -21,11 +35,22 @@ final class TenantInstallPendingCommand extends Command
 {
     private const DEFAULT_LIMIT = 3;
 
+    /**
+     * MySQL/MariaDB vendor codes for missing privileges:
+     * 1044 db access denied, 1142 table command denied, 1143 column command denied,
+     * 1227 specific privilege required.
+     */
+    private const PERMISSION_DENIED_CODES = [1044, 1142, 1143, 1227];
+
+    private readonly LoggerInterface $logger;
+
     public function __construct(
         private readonly Connection $connection,
         private readonly DatabaseSwitchService $databaseSwitchService,
         private readonly LockFactory $lockFactory,
+        ?LoggerInterface $logger = null,
     ) {
+        $this->logger = $logger ?? new NullLogger();
         parent::__construct('tenant:install:pending');
     }
 
@@ -48,12 +73,21 @@ final class TenantInstallPendingCommand extends Command
 
         try {
             $this->databaseSwitchService->switchBackToOriginalDatabase();
-            $this->ensureInstallColumns();
-            $this->ensureMonitorColumns();
+            $installColumnsReady = $this->ensureInstallColumns($output);
+            $monitorColumnsReady = $this->ensureMonitorColumns($output);
 
             if ((bool) $input->getOption('ensure-schema-only')) {
-                $output->writeln('[tenant:install:pending] schema ok');
+                $schemaReady = $installColumnsReady && $monitorColumnsReady;
+                $output->writeln($schemaReady
+                    ? '[tenant:install:pending] schema ok'
+                    : '[tenant:install:pending] schema incomplete | registry user lacks ALTER, see warnings');
 
+                return $schemaReady ? Command::SUCCESS : Command::FAILURE;
+            }
+
+            if (!$installColumnsReady) {
+                // Without installation_status there is no pending queue to read; stay green so
+                // the central cron keeps running, the warning above carries the remediation.
                 return Command::SUCCESS;
             }
 
@@ -75,7 +109,26 @@ final class TenantInstallPendingCommand extends Command
 
             $exitCode = Command::SUCCESS;
             foreach ($pendingTenants as $tenant) {
-                if (!$this->claimTenant((int) $tenant['id'])) {
+                try {
+                    $claimed = $this->claimTenant((int) $tenant['id']);
+                } catch (DriverException $exception) {
+                    if (!$this->isPermissionDenied($exception)) {
+                        throw $exception;
+                    }
+
+                    // Without UPDATE on the registry no tenant can be installed; fail once
+                    // with an actionable message instead of a stack trace per tenant.
+                    $this->warn(
+                        $output,
+                        'registry user lacks UPDATE on `tenancies`; pending tenants cannot be installed',
+                        ['error' => $exception->getMessage()],
+                        true
+                    );
+
+                    return Command::FAILURE;
+                }
+
+                if (!$claimed) {
                     continue;
                 }
 
@@ -92,27 +145,38 @@ final class TenantInstallPendingCommand extends Command
         }
     }
 
-    private function ensureInstallColumns(): void
+    /**
+     * @return bool whether `tenancies.installation_status` exists after this call
+     */
+    private function ensureInstallColumns(OutputInterface $output): bool
     {
-        if (!$this->columnExists('installation_status')) {
-            $this->connection->executeStatement(
-                'ALTER TABLE `tenancies`
-                 ADD `installation_status` ENUM("pending", "installing", "installed", "failed") NOT NULL DEFAULT "pending"'
-            );
-            $this->connection->executeStatement(
-                'UPDATE `tenancies`
-                 SET `installation_status` = "installed"
-                 WHERE `installation_status` = "pending"'
-            );
+        if ($this->columnExists('installation_status')) {
+            return true;
         }
+
+        $alter = 'ALTER TABLE `tenancies`
+                 ADD `installation_status` ENUM("pending", "installing", "installed", "failed") NOT NULL DEFAULT "pending"';
+        if (!$this->executeDdl($alter, $output)) {
+            return false;
+        }
+
+        // Existing tenants predate the installer: mark them installed so they are not re-run.
+        $this->connection->executeStatement(
+            'UPDATE `tenancies`
+             SET `installation_status` = "installed"
+             WHERE `installation_status` = "pending"'
+        );
+
+        return true;
     }
 
     /**
      * Monitor columns in the registry (read by the C3PO monitor). The registry is not
      * migrated by tenant:migrations:migrate, so they are ensured here like installation_status.
      */
-    private function ensureMonitorColumns(): void
+    private function ensureMonitorColumns(OutputInterface $output): bool
     {
+        $ready = true;
         $columns = [
             ['tenancies', 'monitored', 'TINYINT(1) NOT NULL DEFAULT 1'],
             ['tenancies', 'monitor_frequency', 'INT UNSIGNED NOT NULL DEFAULT 1'],
@@ -123,9 +187,64 @@ final class TenantInstallPendingCommand extends Command
         ];
         foreach ($columns as [$table, $column, $definition]) {
             if ($this->tableExists($table) && !$this->columnExists($column, $table)) {
-                $this->connection->executeStatement(sprintf('ALTER TABLE `%s` ADD `%s` %s', $table, $column, $definition));
+                $ready = $this->executeDdl(
+                    sprintf('ALTER TABLE `%s` ADD `%s` %s', $table, $column, $definition),
+                    $output
+                ) && $ready;
             }
         }
+
+        return $ready;
+    }
+
+    /**
+     * Runs a registry DDL statement. A missing ALTER privilege is not fatal: the
+     * registry credential may be read/update only, so log the statement to apply
+     * manually and let the installer continue.
+     */
+    private function executeDdl(string $sql, OutputInterface $output): bool
+    {
+        try {
+            $this->connection->executeStatement($sql);
+
+            return true;
+        } catch (DriverException $exception) {
+            if (!$this->isPermissionDenied($exception)) {
+                throw $exception;
+            }
+
+            $this->warn(
+                $output,
+                'registry DDL skipped, user lacks ALTER; apply manually with a privileged user',
+                [
+                    'sql' => (string) preg_replace('/\s+/', ' ', trim($sql)),
+                    'error' => $exception->getMessage(),
+                ]
+            );
+
+            return false;
+        }
+    }
+
+    private function isPermissionDenied(DriverException $exception): bool
+    {
+        return in_array((int) $exception->getCode(), self::PERMISSION_DENIED_CODES, true);
+    }
+
+    /**
+     * @param array<string, string> $context
+     */
+    private function warn(OutputInterface $output, string $message, array $context, bool $error = false): void
+    {
+        $error
+            ? $this->logger->error('[tenant:install:pending] ' . $message, $context)
+            : $this->logger->warning('[tenant:install:pending] ' . $message, $context);
+
+        $details = '';
+        foreach ($context as $key => $value) {
+            $details .= sprintf(' | %s=%s', $key, $value);
+        }
+        $output->writeln(sprintf('[tenant:install:pending] %s: %s%s', $error ? 'error' : 'warning', $message, $details));
     }
 
     private function tableExists(string $tableName): bool
