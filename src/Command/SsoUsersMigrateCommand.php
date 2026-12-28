@@ -14,7 +14,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * api-platform-multi-tenancy#56. DRY-RUN BY DEFAULT: reads every tenant database and prints counts only
- * (no e-mails, names or phones). The real run needs --execute AND --backup-file pointing to an existing,
+ * (no e-mails, names or phones). EVERY user migrates (nobody is left out). The real run needs --execute AND --backup-file pointing to an existing,
  * non-empty dump made before. Rollback: sso:users:migrate --rollback-batch=<id>.
  */
 #[AsCommand(name: 'sso:users:migrate', description: 'Migra usuários de todos os tenants para o login central (dry-run por padrão).')]
@@ -65,7 +65,7 @@ final class SsoUsersMigrateCommand extends Command
             $label = 'db' . $server['server_id'];
             try {
                 $this->switcher->switchDatabaseByDomain($hosts[0]);
-                $tenants[$label] = ['hosts' => $hosts, 'users' => SsoUserInventory::readTenant($this->connection)];
+                $tenants[$label] = ['hosts' => $hosts, 'tenant_id' => (string) $server['server_id'], 'users' => SsoUserInventory::readTenant($this->connection)];
             } catch (\Throwable $e) {
                 $output->writeln(sprintf('<comment>%s: leitura falhou (%s)</comment>', $label, get_class($e)));
             } finally {
@@ -74,7 +74,7 @@ final class SsoUsersMigrateCommand extends Command
         }
 
         $report = SsoUserInventory::consolidate($tenants);
-        $public = ['mode' => $execute ? 'execute' : 'dry-run', 'summary' => $report['summary'], 'per_tenant' => $report['per_tenant'], 'hosts_per_tenant' => array_map(static fn (array $t): int => count($t['hosts']), $tenants), 'exceptions_by_reason' => array_count_values(array_column($report['exceptions'], 'reason'))];
+        $public = ['mode' => $execute ? 'execute' : 'dry-run', 'summary' => $report['summary'], 'per_tenant' => $report['per_tenant'], 'hosts_per_tenant' => array_map(static fn (array $t): int => count($t['hosts']), $tenants), 'review_by_reason' => array_count_values(array_column($report['exceptions'], 'reason'))];
         $json = json_encode($public, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
         $output->writeln($json);
         if ($file = $input->getOption('report-file')) {
