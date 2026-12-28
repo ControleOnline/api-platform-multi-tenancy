@@ -31,15 +31,14 @@ class SsoCentralSink
         foreach ($identities as $identity) {
             $pdo->beginTransaction();
             try {
-                $col = $identity['type'] === 'email' ? 'email' : 'phone';
-                $sel = $pdo->prepare($col === 'email' ? 'SELECT id FROM sso_identity WHERE lower(email) = ?' : 'SELECT id FROM sso_identity WHERE phone = ?');
-                $sel->execute([$identity['value']]);
+                $sel = $pdo->prepare('SELECT id FROM sso_identity WHERE lower(email) = ?');
+                $sel->execute([$identity['email']]);
                 $id = $sel->fetchColumn();
                 if ($id === false) {
-                    $authId = $this->createAuthUser($identity['type'], $identity['value'], $batch);
+                    $authId = $this->createAuthUser($identity['email'], $batch);
                     $stats['auth_users_created']++;
-                    $ins = $pdo->prepare("INSERT INTO sso_identity ($col, auth_user_id, migration_batch) VALUES (?, ?, ?) RETURNING id");
-                    $ins->execute([$identity['value'], $authId, $batch]);
+                    $ins = $pdo->prepare('INSERT INTO sso_identity (email, technical_email, auth_user_id, migration_batch) VALUES (?, ?, ?, ?) RETURNING id');
+                    $ins->execute([$identity['email'], $identity['technical'] ? 'true' : 'false', $authId, $batch]);
                     $id = $ins->fetchColumn();
                     $stats['created_identities']++;
                 } else {
@@ -48,10 +47,10 @@ class SsoCentralSink
                 foreach ($identity['links'] as $link) {
                     foreach ($link['hosts'] as $host) {
                         $up = $pdo->prepare(
-                            'INSERT INTO sso_tenant_link (identity_id, tenant_host, legacy_user_id, role, status, migration_batch) VALUES (?,?,?,?,?,?)
-                             ON CONFLICT (identity_id, tenant_host) DO NOTHING'
+                            'INSERT INTO sso_tenant_link (identity_id, tenant_host, tenant_id, legacy_user_id, people_id, legacy_login, role, status, migration_batch) VALUES (?,?,?,?,?,?,?,?,?)
+                             ON CONFLICT (identity_id, tenant_host, legacy_user_id) DO NOTHING'
                         );
-                        $up->execute([$id, strtolower($host), $link['legacy_user_id'], $link['role'], $link['status'], $batch]);
+                        $up->execute([$id, strtolower($host), $link['tenant_id'], $link['legacy_user_id'], $link['people_id'], $link['legacy_login'], $link['role'], $link['status'], $batch]);
                         $stats['links'] += $up->rowCount();
                     }
                 }
@@ -67,18 +66,22 @@ class SsoCentralSink
         return $stats;
     }
 
-    /** Removes only what the batch created (identities cascade their links) and the Supabase users it made. */
+    /**
+     * Removes only what the batch created and the Supabase users it made. Identities that gained links from
+     * another source after the migration (e.g. a registration) are kept: only this batch's links are removed.
+     */
     public function rollback(string $batch): array
     {
         $pdo = $this->pdo();
-        $sel = $pdo->prepare('SELECT auth_user_id FROM sso_identity WHERE migration_batch = ? AND auth_user_id IS NOT NULL');
-        $sel->execute([$batch]);
-        $authIds = $sel->fetchAll(\PDO::FETCH_COLUMN);
         $pdo->beginTransaction();
         $l = $pdo->prepare('DELETE FROM sso_tenant_link WHERE migration_batch = ?');
         $l->execute([$batch]);
-        $i = $pdo->prepare('DELETE FROM sso_identity WHERE migration_batch = ?');
+        $i = $pdo->prepare(
+            'DELETE FROM sso_identity i WHERE i.migration_batch = ?
+               AND NOT EXISTS (SELECT 1 FROM sso_tenant_link t WHERE t.identity_id = i.id) RETURNING i.auth_user_id'
+        );
         $i->execute([$batch]);
+        $authIds = array_filter($i->fetchAll(\PDO::FETCH_COLUMN));
         $pdo->commit();
         foreach ($authIds as $authId) {
             $this->adminRequest('DELETE', '/auth/v1/admin/users/' . $authId);
@@ -90,13 +93,9 @@ class SsoCentralSink
     }
 
     /** The user is created WITHOUT password: first access goes through "define password" (recovery). */
-    private function createAuthUser(string $type, string $value, string $batch): string
+    private function createAuthUser(string $email, string $batch): string
     {
-        $body = $type === 'email'
-            ? ['email' => $value, 'email_confirm' => true]
-            : ['phone' => $value, 'phone_confirm' => true];
-        $body['user_metadata'] = ['migration_batch' => $batch];
-        $data = $this->adminRequest('POST', '/auth/v1/admin/users', $body);
+        $data = $this->adminRequest('POST', '/auth/v1/admin/users', ['email' => $email, 'email_confirm' => true, 'user_metadata' => ['migration_batch' => $batch]]);
         if (empty($data['id'])) {
             throw new \RuntimeException('Supabase did not return the created user id.');
         }
