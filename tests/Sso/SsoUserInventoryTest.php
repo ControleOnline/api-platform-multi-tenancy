@@ -105,6 +105,87 @@ final class SsoUserInventoryTest extends TestCase
         self::assertSame(1, $r['summary']['users_migrated']);
     }
 
+    private function withEmails(array $user, array $emails, array $companies = []): array
+    {
+        $user['emails'] = array_map(static fn ($e): array => is_array($e) ? $e : ['email' => $e, 'confirmed' => true], $emails);
+        $user['companies'] = $companies;
+
+        return $user;
+    }
+
+    /** Luiz 28/12 23:53: three e-mails of the same person = one central id, same tenants. */
+    public function testThreeEmailsOfOnePersonAreOneIdentityWithTheSameTenants(): void
+    {
+        $r = SsoUserInventory::consolidate([
+            'A' => $this->tenant([$this->withEmails($this->user(1, 'luiz.kim@controleonline.com', ['owner'], true, null, 10), ['luiz.kim@controleonline.com', 'luizkim@gmail.com'])]),
+            'B' => $this->tenant([$this->withEmails($this->user(7, 'luiz.kim@jaguncos.com.br', ['owner'], true, null, 70), ['luiz.kim@jaguncos.com.br', 'LuizKim@Gmail.com'])], 'b.example', '2'),
+        ]);
+        self::assertSame(1, $r['summary']['identities']);
+        $identity = array_values($r['identities'])[0];
+        self::assertEqualsCanonicalizing(['luiz.kim@controleonline.com', 'luizkim@gmail.com', 'luiz.kim@jaguncos.com.br'], array_column($identity['emails'], 'email'));
+        self::assertSame(1, count(array_filter(array_column($identity['emails'], 'primary'))));
+        self::assertSame(['A', 'B'], array_column($identity['links'], 'tenant'));
+        self::assertSame(['active', 'active'], array_column($identity['links'], 'status'));
+        self::assertSame(1, $r['summary']['identities_with_several_emails']);
+        self::assertSame([], $r['exceptions']);
+    }
+
+    public function testUnconfirmedExtraEmailNeverJoinsTwoPeople(): void
+    {
+        $r = SsoUserInventory::consolidate([
+            'A' => $this->tenant([$this->withEmails($this->user(1, 'a@x.com', ['owner'], true, null, 10), ['a@x.com', ['email' => 'b@x.com', 'confirmed' => false]])]),
+            'B' => $this->tenant([$this->withEmails($this->user(2, 'b@x.com', ['owner'], true, null, 20), ['b@x.com'])], 'b.example', '2'),
+        ]);
+        self::assertSame(2, $r['summary']['identities']);
+        self::assertSame(['a@x.com'], array_column($r['identities']['a@x.com']['emails'], 'email'));
+    }
+
+    public function testUnconfirmedEmailInSeveralTenantsGoesToReviewUnlessTheCoordinatorMergesIt(): void
+    {
+        $tenants = [
+            'A' => $this->tenant([$this->withEmails($this->user(1, 'ana@x.com', ['owner'], true, null, 10), ['ana@x.com'])]),
+            'B' => $this->tenant([$this->withEmails($this->user(5, 'ana@x.com', ['manager'], true, null, 50), [['email' => 'ana@x.com', 'confirmed' => false]])], 'b.example', '2'),
+        ];
+        $strict = SsoUserInventory::consolidate($tenants);
+        self::assertSame(['active', 'review'], array_column($strict['identities']['ana@x.com']['links'], 'status'));
+        self::assertSame([['tenant' => 'B', 'user_id' => 5, 'reason' => SsoUserInventory::REASON_UNVERIFIED]], $strict['exceptions']);
+        self::assertSame(1, $strict['summary']['unverified_multi_tenant_review']);
+
+        $merged = SsoUserInventory::consolidate($tenants, true);
+        self::assertSame(['active', 'active'], array_column($merged['identities']['ana@x.com']['links'], 'status'));
+        self::assertSame(1, $merged['summary']['unverified_multi_tenant_merged']);
+        self::assertSame([], $merged['exceptions']);
+    }
+
+    public function testConfirmedSecondaryEmailOfAnotherPersonInTheSameTenantGoesToReview(): void
+    {
+        $r = SsoUserInventory::consolidate(['A' => $this->tenant([
+            $this->withEmails($this->user(1, 'a@x.com', ['owner'], true, null, 10), ['a@x.com', 'shared@x.com']),
+            $this->withEmails($this->user(2, 'shared@x.com', ['owner'], true, null, 20), ['shared@x.com']),
+        ])]);
+        self::assertSame(1, $r['summary']['identities']);
+        self::assertSame(['active', 'review'], array_column(array_values($r['identities'])[0]['links'], 'status'));
+        self::assertSame(SsoUserInventory::REASON_OTHER_PERSON, $r['exceptions'][0]['reason']);
+    }
+
+    public function testOnlyOperableCompaniesAreCarriedToTheLink(): void
+    {
+        $r = SsoUserInventory::consolidate(['A' => $this->tenant([
+            $this->withEmails($this->user(1, 'a@x.com', ['owner', 'client'], true, null, 10), ['a@x.com'], [['people_id' => 100, 'role' => 'owner'], ['people_id' => 200, 'role' => 'client'], ['people_id' => 100, 'role' => 'manager']]),
+        ])]);
+        self::assertSame([['people_id' => 100, 'role' => 'owner']], $r['identities']['a@x.com']['links'][0]['companies']);
+        self::assertSame(1, $r['summary']['company_links']);
+    }
+
+    public function testConfirmedEmailIsPreferredAsPrimary(): void
+    {
+        $r = SsoUserInventory::consolidate(['A' => $this->tenant([
+            $this->withEmails($this->user(1, 'old@x.com', ['owner'], true, null, 10), [['email' => 'old@x.com', 'confirmed' => false], 'new@x.com']),
+        ])]);
+        self::assertSame(['new@x.com'], array_keys($r['identities']));
+        self::assertSame(['new@x.com', 'old@x.com'], array_column($r['identities']['new@x.com']['emails'], 'email'));
+    }
+
     public function testEmailRuleAndTechnicalEmail(): void
     {
         self::assertSame('joao.3@usuarios.controleonline.com', SsoEmailRule::technical('JOAO', '3'));
