@@ -1,0 +1,67 @@
+# Runs this module inside the reviewed api-community composition (same contract as the other api-platform-*
+# modules): the API container boots with this module and the module tests in tests/ pass (api-platform-multi-tenancy#56).
+name: Module checks
+
+on:
+  pull_request:
+    branches: [dev, staging, master]
+  push:
+    branches: ['task-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api-community:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: module
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ControleOnline/api-community
+          ref: dev
+          path: api
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+          extensions: sodium, pdo_pgsql, curl
+          tools: composer:v2
+
+      - name: Check PHP syntax
+        run: find module/src module/tests -type f -name '*.php' -print0 | xargs -0 -r -n1 php -l
+
+      - name: Install the reviewed API packages
+        working-directory: api
+        run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
+
+      - name: Use this module in the API
+        run: |
+          set -eu
+          rm -rf api/vendor/controleonline/multi-tenancy
+          mkdir -p api/vendor/controleonline/multi-tenancy
+          rsync -a --exclude .git module/ api/vendor/controleonline/multi-tenancy/
+          # src/ is autoloaded by the reviewed package; regenerate the class map so new module classes resolve.
+          cd api && composer dump-autoload --no-interaction --no-scripts
+
+      - name: Verify application container boot
+        working-directory: api
+        env:
+          APP_ENV: test
+        run: php bin/console about --no-debug
+
+      - name: Module tests
+        working-directory: api
+        env:
+          APP_ENV: test
+        run: vendor/bin/phpunit -c phpunit.xml.dist vendor/controleonline/multi-tenancy/tests
