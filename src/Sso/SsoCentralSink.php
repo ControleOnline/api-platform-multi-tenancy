@@ -3,15 +3,20 @@
 namespace ControleOnline\Sso;
 
 /**
- * Writes consolidated identities to the central model (Supabase Auth + api-auth tables).
- * Idempotent (upsert by login key / tenant host) and reversible: every row created carries the
- * migration batch, and rollback() removes only what the batch created. Legacy rows are never touched.
+ * Writes consolidated identities to the central model (Supabase Auth + api-auth tables, schema of api-auth#5).
+ * Idempotent (e-mail is globally unique in sso_identity_email; links are unique per identity/host/legacy user)
+ * and reversible: every row created carries the migration batch (`migration_batch` column, or
+ * `source = migration:<batch>` on e-mails, or `evidence.batch` on merge requests) and rollback() removes only that.
+ * Legacy tenant rows are never touched.
  */
 class SsoCentralSink
 {
     private ?\PDO $pdo = null;
 
-    public function __construct(private array $env) {}
+    public function __construct(private array $env, ?\PDO $pdo = null)
+    {
+        $this->pdo = $pdo;
+    }
 
     private function pdo(): \PDO
     {
@@ -23,40 +28,69 @@ class SsoCentralSink
         );
     }
 
-    /** @return array{created_identities:int,existing_identities:int,links:int,auth_users_created:int} */
+    /**
+     * Applies the plan. For each identity of the plan:
+     *  - none of its e-mails exists centrally: creates the Supabase user (no password: first access = "define
+     *    password" by recovery) + sso_identity + one sso_identity_email row per e-mail;
+     *  - its e-mails already belong to ONE central identity: reuses it and adds only the free e-mails;
+     *  - they belong to SEVERAL central identities: never merges. Links go to the owner of the primary e-mail as
+     *    `review` and a pending `migration_review` merge request is opened for each other identity (human decides
+     *    with POST /sso/merges/decide in api-auth).
+     *
+     * @return array<string,int>
+     */
     public function apply(array $identities, string $batch): array
     {
-        $stats = ['created_identities' => 0, 'existing_identities' => 0, 'links' => 0, 'auth_users_created' => 0];
+        $stats = ['created_identities' => 0, 'existing_identities' => 0, 'emails_added' => 0, 'links' => 0, 'company_links' => 0, 'auth_users_created' => 0, 'merge_requests' => 0, 'links_review_conflict' => 0];
         $pdo = $this->pdo();
+        $source = 'migration:' . $batch;
         foreach ($identities as $identity) {
+            $owners = $this->owners(array_column($identity['emails'], 'email'));
+            $conflict = count(array_unique($owners)) > 1;
+            $authId = null;
             $pdo->beginTransaction();
             try {
-                $sel = $pdo->prepare('SELECT id FROM sso_identity WHERE lower(email) = ?');
-                $sel->execute([$identity['email']]);
-                $id = $sel->fetchColumn();
-                if ($id === false) {
+                if ($owners === []) {
                     $authId = $this->createAuthUser($identity['email'], $batch);
                     $stats['auth_users_created']++;
                     $ins = $pdo->prepare('INSERT INTO sso_identity (email, technical_email, auth_user_id, migration_batch) VALUES (?, ?, ?, ?) RETURNING id');
                     $ins->execute([$identity['email'], $identity['technical'] ? 'true' : 'false', $authId, $batch]);
-                    $id = $ins->fetchColumn();
+                    $id = (string) $ins->fetchColumn();
                     $stats['created_identities']++;
                 } else {
+                    $id = $owners[$identity['email']] ?? reset($owners);
                     $stats['existing_identities']++;
                 }
+                $stats['emails_added'] += $this->addEmails($id, $identity['emails'], $authId, $owners === [], $source);
+                if ($conflict) {
+                    foreach (array_unique(array_values($owners)) as $other) {
+                        if ($other !== $id) {
+                            $stats['merge_requests'] += $this->requestMerge($id, $other, array_search($other, $owners, true) ?: null, $batch);
+                        }
+                    }
+                }
                 foreach ($identity['links'] as $link) {
+                    $status = $link['status'];
+                    if ($conflict && $status === 'active') {
+                        $status = 'review'; // fail-closed until the merge request is decided
+                        $stats['links_review_conflict']++;
+                    }
                     foreach ($link['hosts'] as $host) {
-                        $up = $pdo->prepare(
-                            'INSERT INTO sso_tenant_link (identity_id, tenant_host, tenant_id, legacy_user_id, people_id, legacy_login, role, status, migration_batch) VALUES (?,?,?,?,?,?,?,?,?)
-                             ON CONFLICT (identity_id, tenant_host, legacy_user_id) DO NOTHING'
-                        );
-                        $up->execute([$id, strtolower($host), $link['tenant_id'], $link['legacy_user_id'], $link['people_id'], $link['legacy_login'], $link['role'], $link['status'], $batch]);
-                        $stats['links'] += $up->rowCount();
+                        $linkId = $this->insertLink($id, strtolower($host), $link, $status, $batch);
+                        if ($linkId === null) {
+                            continue; // already there (re-run or tenant registration): never overwrite status/companies
+                        }
+                        $stats['links']++;
+                        $stats['company_links'] += $this->insertCompanies($linkId, $link['companies'] ?? []);
                     }
                 }
                 $pdo->commit();
             } catch (\Throwable $e) {
                 $pdo->rollBack();
+                if (!empty($authId)) {
+                    // the database rows were rolled back: drop the Supabase user too, so a re-run can create it again
+                    $this->adminRequest('DELETE', '/auth/v1/admin/users/' . $authId);
+                }
                 throw $e;
             }
         }
@@ -66,19 +100,98 @@ class SsoCentralSink
         return $stats;
     }
 
+    /** @return array<string,string> e-mail => central identity id, for the e-mails that already exist */
+    private function owners(array $emails): array
+    {
+        if ($emails === []) {
+            return [];
+        }
+        $st = $this->pdo()->prepare('SELECT lower(email) AS email, identity_id FROM sso_identity_email WHERE lower(email) IN (' . implode(',', array_fill(0, count($emails), '?')) . ')');
+        $st->execute(array_values($emails));
+        $out = [];
+        foreach ($st->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $out[(string) $row['email']] = (string) $row['identity_id'];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Logins the tenant accepted and confirmed e-mails are stored as verified (they are the addresses the person
+     * already uses; the first access still proves possession through the recovery code sent to that mailbox).
+     * The primary row of a NEW identity holds its Supabase credential. Taken e-mails are skipped (global unique).
+     */
+    private function addEmails(string $identityId, array $emails, ?string $authId, bool $newIdentity, string $source): int
+    {
+        $added = 0;
+        $st = $this->pdo()->prepare(
+            'INSERT INTO sso_identity_email (identity_id, email, auth_user_id, is_primary, verified_at, source) VALUES (?, ?, ?, ?, now(), ?) ON CONFLICT DO NOTHING'
+        );
+        foreach ($emails as $email) {
+            $primary = $newIdentity && !empty($email['primary']);
+            $st->execute([$identityId, $email['email'], $primary ? $authId : null, $primary ? 'true' : 'false', !empty($email['technical']) ? 'technical' : $source]);
+            $added += $st->rowCount();
+        }
+
+        return $added;
+    }
+
+    private function requestMerge(string $target, string $other, ?string $email, string $batch): int
+    {
+        $st = $this->pdo()->prepare(
+            'INSERT INTO sso_identity_merge (target_identity_id, source_identity_id, email, reason, evidence) VALUES (?, ?, ?, ?, CAST(? AS jsonb)) ON CONFLICT DO NOTHING'
+        );
+        $st->execute([$target, $other, $email, 'migration_review', json_encode(['batch' => $batch, 'origin' => 'sso:users:migrate'])]);
+
+        return $st->rowCount();
+    }
+
+    /** @return int|null the new link id, or null when it already existed */
+    private function insertLink(string $identityId, string $host, array $link, string $status, string $batch): ?int
+    {
+        $st = $this->pdo()->prepare(
+            'INSERT INTO sso_tenant_link (identity_id, tenant_host, tenant_id, legacy_user_id, people_id, legacy_login, role, status, migration_batch) VALUES (?,?,?,?,?,?,?,?,?)
+             ON CONFLICT (identity_id, tenant_host, legacy_user_id) DO NOTHING RETURNING id'
+        );
+        $st->execute([$identityId, $host, $link['tenant_id'], $link['legacy_user_id'], $link['people_id'], $link['legacy_login'], $link['role'], $status, $batch]);
+        $id = $st->fetchColumn();
+
+        return $id === false ? null : (int) $id;
+    }
+
+    /** Only operable companies reach this point (filtered by SsoUserInventory). */
+    private function insertCompanies(int $linkId, array $companies): int
+    {
+        $count = 0;
+        $st = $this->pdo()->prepare('INSERT INTO sso_company_link (tenant_link_id, company_people_id, role) VALUES (?, ?, ?) ON CONFLICT (tenant_link_id, company_people_id) DO NOTHING');
+        foreach ($companies as $company) {
+            $st->execute([$linkId, $company['people_id'], $company['role']]);
+            $count += $st->rowCount();
+        }
+
+        return $count;
+    }
+
     /**
      * Removes only what the batch created and the Supabase users it made. Identities that gained links from
-     * another source after the migration (e.g. a registration) are kept: only this batch's links are removed.
+     * another source after the migration (e.g. a registration) are kept: only this batch's links/e-mails go.
      */
     public function rollback(string $batch): array
     {
         $pdo = $this->pdo();
         $pdo->beginTransaction();
-        $l = $pdo->prepare('DELETE FROM sso_tenant_link WHERE migration_batch = ?');
+        $m = $pdo->prepare("DELETE FROM sso_identity_merge WHERE status = 'pending' AND evidence->>'batch' = ?");
+        $m->execute([$batch]);
+        $l = $pdo->prepare('DELETE FROM sso_tenant_link WHERE migration_batch = ?'); // company links cascade
         $l->execute([$batch]);
+        $e = $pdo->prepare('DELETE FROM sso_identity_email WHERE source = ? AND NOT is_primary');
+        $e->execute(['migration:' . $batch]);
         $i = $pdo->prepare(
             'DELETE FROM sso_identity i WHERE i.migration_batch = ?
-               AND NOT EXISTS (SELECT 1 FROM sso_tenant_link t WHERE t.identity_id = i.id) RETURNING i.auth_user_id'
+               AND NOT EXISTS (SELECT 1 FROM sso_tenant_link t WHERE t.identity_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM sso_identity_merge g WHERE g.target_identity_id = i.id OR g.source_identity_id = i.id)
+               AND NOT EXISTS (SELECT 1 FROM sso_identity x WHERE x.merged_into = i.id)
+             RETURNING i.auth_user_id'
         );
         $i->execute([$batch]);
         $authIds = array_filter($i->fetchAll(\PDO::FETCH_COLUMN));
@@ -89,11 +202,11 @@ class SsoCentralSink
         $pdo->prepare('INSERT INTO sso_audit (actor, action, detail) VALUES (?,?,?)')
             ->execute(['sso:users:rollback', 'migration.rollback', json_encode(['batch' => $batch])]);
 
-        return ['links_removed' => $l->rowCount(), 'identities_removed' => $i->rowCount(), 'auth_users_removed' => count($authIds)];
+        return ['merge_requests_removed' => $m->rowCount(), 'links_removed' => $l->rowCount(), 'emails_removed' => $e->rowCount(), 'identities_removed' => $i->rowCount(), 'auth_users_removed' => count($authIds)];
     }
 
     /** The user is created WITHOUT password: first access goes through "define password" (recovery). */
-    private function createAuthUser(string $email, string $batch): string
+    protected function createAuthUser(string $email, string $batch): string
     {
         $data = $this->adminRequest('POST', '/auth/v1/admin/users', ['email' => $email, 'email_confirm' => true, 'user_metadata' => ['migration_batch' => $batch]]);
         if (empty($data['id'])) {
@@ -103,7 +216,7 @@ class SsoCentralSink
         return (string) $data['id'];
     }
 
-    private function adminRequest(string $method, string $path, ?array $body = null): array
+    protected function adminRequest(string $method, string $path, ?array $body = null): array
     {
         $ch = curl_init(rtrim($this->env['SUPABASE_URL'], '/') . $path);
         curl_setopt_array($ch, [
