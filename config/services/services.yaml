@@ -5,7 +5,8 @@ services:
         public: true
     ControleOnline\:
         resource: '../../src/*'
-        exclude: '../../src/{DependencyInjection,Entity,Resource,Migrations,Library,Message,Tests,Kernel.php}'
+        exclude: '../../src/{DependencyInjection,Entity,Resource,Migrations,Library,Message,Tests,Sso,Kernel.php}'
+        # Sso/: plain objects built by SsoUsersMigrateCommand with runtime env (no autowirable args).
     ControleOnline\Repository\:
         resource: '../../src/Repository'
         tags: ['doctrine.repository_service']

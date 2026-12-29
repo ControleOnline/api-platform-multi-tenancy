@@ -1,15 +1,24 @@
 {
-  "version": "1.0.13",
+  "version": "1.0.14",
   "rc": 1,
-  "branch": "rc/1.0.13-rc.1",
-  "baseMaster": "372cac96ff68f3c4fa6840ef3debf8fb4c31e90f",
-  "baseTag": "v1.0.12",
+  "branch": "rc/1.0.14-rc.1",
+  "baseMaster": "e1dfe43b4fc2634cf94337d96105365be20ea6a5",
+  "baseTag": "v1.0.13",
   "tasks": [
-    535
+    56
   ],
-  "taskRepository": "ControleOnline/api-community",
+  "taskRepository": "ControleOnline/api-platform-multi-tenancy",
   "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-multi-tenancy": "3d3c7f1f4507b2fd00e758bbe40e4201d1ac192a"
+    "ControleOnline/api-platform-multi-tenancy": "be941e6d610a245711ffb1b10f13f956b70829a5"
+  },
+  "composition": {
+    "task-56": [
+      "fb37817e2f8c4b659422b74406728fd4974cc01d",
+      "7546c7693d8e6a2d50bad97accac43569b4e2cdd",
+      "674af82e537a804c1f3353881f859f784b0a2781",
+      "8b6f3283db6c9de1b785577c7f5ae2bf93a3ed43",
+      "2e3fd9f2ddae36e0fbcdbd920eeb4eb3522b3946"
+    ]
   }
 }
