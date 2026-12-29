@@ -6,7 +6,7 @@ namespace ControleOnline\Sso;
  * Writes consolidated identities to the central model (Supabase Auth + api-auth tables, schema of api-auth#5).
  * Idempotent (e-mail is globally unique in sso_identity_email; links are unique per identity/host/legacy user)
  * and reversible: every row created carries the migration batch (`migration_batch` column, or
- * `source = migration:<batch>` on e-mails, or `evidence.batch` on merge requests) and rollback() removes only that.
+ * `source = migration:<batch>[:technical]` on e-mails, or `evidence.batch` on merge requests) and rollback() removes only that.
  * Legacy tenant rows are never touched.
  */
 class SsoCentralSink
@@ -43,7 +43,6 @@ class SsoCentralSink
     {
         $stats = ['created_identities' => 0, 'existing_identities' => 0, 'emails_added' => 0, 'links' => 0, 'company_links' => 0, 'auth_users_created' => 0, 'merge_requests' => 0, 'links_review_conflict' => 0];
         $pdo = $this->pdo();
-        $source = 'migration:' . $batch;
         foreach ($identities as $identity) {
             $owners = $this->owners(array_column($identity['emails'], 'email'));
             $conflict = count(array_unique($owners)) > 1;
@@ -61,7 +60,7 @@ class SsoCentralSink
                     $id = $owners[$identity['email']] ?? reset($owners);
                     $stats['existing_identities']++;
                 }
-                $stats['emails_added'] += $this->addEmails($id, $identity['emails'], $authId, $owners === [], $source);
+                $stats['emails_added'] += $this->addEmails($id, $identity['emails'], $authId, $owners === [], $batch);
                 if ($conflict) {
                     foreach (array_unique(array_values($owners)) as $other) {
                         if ($other !== $id) {
@@ -117,23 +116,56 @@ class SsoCentralSink
     }
 
     /**
-     * Logins the tenant accepted and confirmed e-mails are stored as verified (they are the addresses the person
-     * already uses; the first access still proves possession through the recovery code sent to that mailbox).
-     * The primary row of a NEW identity holds its Supabase credential. Taken e-mails are skipped (global unique).
+     * Writes one sso_identity_email row per e-mail. Taken e-mails are skipped (global unique). The primary row of
+     * a NEW identity holds its Supabase credential.
      */
-    private function addEmails(string $identityId, array $emails, ?string $authId, bool $newIdentity, string $source): int
+    private function addEmails(string $identityId, array $emails, ?string $authId, bool $newIdentity, string $batch): int
     {
         $added = 0;
         $st = $this->pdo()->prepare(
-            'INSERT INTO sso_identity_email (identity_id, email, auth_user_id, is_primary, verified_at, source) VALUES (?, ?, ?, ?, now(), ?) ON CONFLICT DO NOTHING'
+            'INSERT INTO sso_identity_email (identity_id, email, auth_user_id, is_primary, verified_at, source)
+             VALUES (?, ?, ?, ?, CASE WHEN ? THEN now() END, ?) ON CONFLICT DO NOTHING'
         );
         foreach ($emails as $email) {
-            $primary = $newIdentity && !empty($email['primary']);
-            $st->execute([$identityId, $email['email'], $primary ? $authId : null, $primary ? 'true' : 'false', !empty($email['technical']) ? 'technical' : $source]);
+            $row = self::emailRow($email, $newIdentity, $authId, $batch);
+            $st->execute([$identityId, $row['email'], $row['auth_user_id'], $row['is_primary'] ? 'true' : 'false', $row['verified'] ? 'true' : 'false', $row['source']]);
             $added += $st->rowCount();
         }
 
         return $added;
+    }
+
+    /**
+     * Central row for one planned e-mail (pure, unit-tested).
+     *  - verified (verified_at set) ONLY when a tenant confirmed it (`email.confirmed = 1`, see SsoUserInventory):
+     *    api-auth resolves logins and new sign-ups only through verified rows, so an address nobody proved must
+     *    not capture anyone. An unconfirmed login stays NULL until its owner proves possession in api-auth.
+     *  - technical e-mails (@usuarios.controleonline.com) are platform-owned and generated per legacy user, so no
+     *    person can own or sign up with them: they count as verified, otherwise the legacy login (which api-auth
+     *    resolves through the identity's technical e-mail) could never sign in.
+     *  - source always carries the batch (`migration:<batch>` or `migration:<batch>:technical`) so rollback()
+     *    finds every row the batch added, including secondary technical e-mails.
+     *
+     * @return array{email:string,auth_user_id:?string,is_primary:bool,verified:bool,source:string}
+     */
+    public static function emailRow(array $email, bool $newIdentity, ?string $authId, string $batch): array
+    {
+        $technical = !empty($email['technical']);
+        $primary = $newIdentity && !empty($email['primary']);
+
+        return [
+            'email' => (string) $email['email'],
+            'auth_user_id' => $primary ? $authId : null,
+            'is_primary' => $primary,
+            'verified' => $technical || !empty($email['verified']),
+            'source' => self::emailSources($batch)[$technical ? 1 : 0],
+        ];
+    }
+
+    /** @return array{0:string,1:string} e-mail sources a batch writes: [real, technical] */
+    public static function emailSources(string $batch): array
+    {
+        return ['migration:' . $batch, 'migration:' . $batch . ':technical'];
     }
 
     private function requestMerge(string $target, string $other, ?string $email, string $batch): int
@@ -184,8 +216,8 @@ class SsoCentralSink
         $m->execute([$batch]);
         $l = $pdo->prepare('DELETE FROM sso_tenant_link WHERE migration_batch = ?'); // company links cascade
         $l->execute([$batch]);
-        $e = $pdo->prepare('DELETE FROM sso_identity_email WHERE source = ? AND NOT is_primary');
-        $e->execute(['migration:' . $batch]);
+        $e = $pdo->prepare('DELETE FROM sso_identity_email WHERE source IN (?, ?) AND NOT is_primary');
+        $e->execute(self::emailSources($batch));
         $i = $pdo->prepare(
             'DELETE FROM sso_identity i WHERE i.migration_batch = ?
                AND NOT EXISTS (SELECT 1 FROM sso_tenant_link t WHERE t.identity_id = i.id)
