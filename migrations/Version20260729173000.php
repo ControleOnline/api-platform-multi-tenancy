@@ -215,15 +215,7 @@ final class Version20260729173000 extends AbstractMigration
                 'command' => 'tenant:messenger:consume',
                 'arguments' => ['async', '--time-limit=50'],
             ],
-            [
-                'scope' => 'tenant',
-                'title' => 'Servidor WebSocket por tenant',
-                'description' => 'Mantem o servidor WebSocket ativo para o tenant.',
-                'enabled' => true,
-                'cronExpression' => '* * * * *',
-                'command' => 'websocket:start',
-                'arguments' => ['--port=8080'],
-            ],
+            // websocket:start is no longer seeded: the WebSocket server was replaced by Firebase (#67).
             [
                 'scope' => 'tenant',
                 'title' => 'Importacoes por tenant',
