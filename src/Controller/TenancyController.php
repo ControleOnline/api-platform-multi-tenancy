@@ -3,6 +3,7 @@
 namespace ControleOnline\Controller;
 
 use ControleOnline\Service\TenancyRegistryService;
+use ControleOnline\Service\TenancyServerRegistry;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
@@ -13,7 +14,14 @@ final class TenancyController
 {
     public function __construct(
         private TenancyRegistryService $tenancyRegistryService,
+        private TenancyServerRegistry $tenancyServerRegistry,
     ) {}
+
+    #[Route('/tenancies/servers', name: 'controleonline_tenancies_servers', methods: ['GET'])]
+    public function servers(): JsonResponse
+    {
+        return new JsonResponse(['items' => $this->tenancyServerRegistry->listServers()]);
+    }
 
     #[Route('/tenancies', name: 'controleonline_tenancies_list', methods: ['GET'])]
     public function list(Request $request): JsonResponse
