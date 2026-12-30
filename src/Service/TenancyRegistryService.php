@@ -14,6 +14,7 @@ class TenancyRegistryService
     public function __construct(
         private Connection $connection,
         private DatabaseSwitchService $databaseSwitchService,
+        private TenancyServerRegistry $servers,
     ) {}
 
     public function list(array $filters = []): array
@@ -83,7 +84,8 @@ class TenancyRegistryService
         $this->databaseSwitchService->switchBackToOriginalDatabase();
         $this->ensureInstallColumn();
 
-        $data = $this->normalizePayload($payload);
+        $serverId = $this->servers->existingServerId($payload);
+        $data = $serverId === null ? $this->normalizePayload($payload) : $this->normalizeHostPayload($payload);
         $existingId = $this->connection->fetchOne(
             'SELECT `id` FROM `tenancies` WHERE `app_host` = :app_host LIMIT 1',
             ['app_host' => $data['app_host']],
@@ -98,7 +100,7 @@ class TenancyRegistryService
 
         $this->connection->executeStatement(
             $this->buildInsertSql($data),
-            $this->buildInsertParams($data),
+            $this->buildInsertParams($data, $serverId),
             $this->buildInsertTypes($data)
         );
 
@@ -110,7 +112,10 @@ class TenancyRegistryService
         $this->databaseSwitchService->switchBackToOriginalDatabase();
         $this->ensureInstallColumn();
         $current = $this->get($id);
-        $data = $this->normalizePayload($payload, $current, false);
+        $serverId = $this->servers->existingServerId($payload);
+        $data = $serverId === null
+            ? $this->normalizePayload($payload, $current, false)
+            : $this->normalizeHostPayload($payload, $current);
 
         $sets = [
             '`app_host` = :app_host',
@@ -128,7 +133,7 @@ class TenancyRegistryService
         ];
 
         $sets[] = '`server_id` = :server_id';
-        $params['server_id'] = $this->findOrCreateConnectionServer(
+        $params['server_id'] = $serverId ?? $this->servers->findOrCreateConnectionServer(
             $data,
             array_key_exists('db_password', $payload) ? trim((string) $payload['db_password']) : null
         );
@@ -203,6 +208,14 @@ class TenancyRegistryService
         return $data;
     }
 
+    private function normalizeHostPayload(array $payload, array $current = []): array
+    {
+        return [
+            'app_host' => $this->requireDomain($payload['app_host'] ?? $payload['appHost'] ?? $current['appHost'] ?? ''),
+            'installation_status' => $this->normalizeStatus($payload['installation_status'] ?? $payload['installationStatus'] ?? $current['installationStatus'] ?? 'pending'),
+        ];
+    }
+
     private function normalizeRow(array $row): array
     {
         return [
@@ -257,11 +270,11 @@ class TenancyRegistryService
                 (:app_host, :server_id, :installation_status)';
     }
 
-    private function buildInsertParams(array $data): array
+    private function buildInsertParams(array $data, ?int $serverId = null): array
     {
         return [
             'app_host' => $data['app_host'],
-            'server_id' => $this->findOrCreateConnectionServer($data, $data['db_password'] ?? null),
+            'server_id' => $serverId ?? $this->servers->findOrCreateConnectionServer($data, $data['db_password'] ?? null),
             'installation_status' => $data['installation_status'],
         ];
     }
@@ -273,149 +286,6 @@ class TenancyRegistryService
             'server_id' => ParameterType::INTEGER,
             'installation_status' => ParameterType::STRING,
         ];
-    }
-
-    private function findOrCreateConnectionServer(array $data, ?string $password = null): int
-    {
-        $this->ensureServerConnectionSchema();
-        $connectionHash = $this->buildConnectionHash($data);
-
-        $params = [
-            'connection_hash' => $connectionHash,
-            'driver' => $data['db_driver'],
-            'host' => $data['db_host'],
-            'db_name' => $data['db_name'],
-            'db_instance' => $data['db_instance'] ?? null,
-            'port' => $data['db_port'],
-            'user' => $data['db_user'],
-        ];
-        $types = [
-            'connection_hash' => ParameterType::STRING,
-            'driver' => ParameterType::STRING,
-            'host' => ParameterType::STRING,
-            'db_name' => ParameterType::STRING,
-            'db_instance' => $params['db_instance'] === null ? ParameterType::NULL : ParameterType::STRING,
-            'port' => ParameterType::INTEGER,
-            'user' => ParameterType::STRING,
-        ];
-
-        $existingId = $this->connection->fetchOne(
-            'SELECT `id`
-             FROM `servers`
-             WHERE `connection_hash` = :connection_hash
-             LIMIT 1',
-            ['connection_hash' => $params['connection_hash']],
-            ['connection_hash' => ParameterType::STRING]
-        );
-
-        if ($existingId) {
-            if ($password !== null && trim($password) !== '') {
-                $this->connection->executeStatement(
-                    'UPDATE `servers`
-                     SET `password` = AES_ENCRYPT(:password, :tenancy_secret)
-                     WHERE `id` = :id',
-                    [
-                        'password' => trim($password),
-                        'tenancy_secret' => $this->getTenancySecret(),
-                        'id' => (int) $existingId,
-                    ],
-                    [
-                        'password' => ParameterType::STRING,
-                        'tenancy_secret' => ParameterType::STRING,
-                        'id' => ParameterType::INTEGER,
-                    ]
-                );
-            }
-
-            return (int) $existingId;
-        }
-
-        $password = trim((string) $password);
-        if ($password === '') {
-            throw new BadRequestHttpException('db_password is required for a new server connection.');
-        }
-
-        $this->connection->executeStatement(
-            'INSERT INTO `servers` (
-                `driver`,
-                `port`,
-                `host`,
-                `db_name`,
-                `db_instance`,
-                `user`,
-                `password`,
-                `connection_hash`
-             ) VALUES (
-                :driver,
-                :port,
-                :host,
-                :db_name,
-                :db_instance,
-                :user,
-                AES_ENCRYPT(:password, :tenancy_secret),
-                :connection_hash
-             )',
-            $params + [
-                'password' => $password,
-                'tenancy_secret' => $this->getTenancySecret(),
-            ],
-            $types + [
-                'password' => ParameterType::STRING,
-                'tenancy_secret' => ParameterType::STRING,
-            ]
-        );
-
-        return (int) $this->connection->lastInsertId();
-    }
-
-    private function buildConnectionHash(array $data): string
-    {
-        return hash('sha256', implode('|', [
-            $data['db_driver'],
-            $data['db_host'],
-            $data['db_name'],
-            $data['db_user'],
-            (string) $data['db_port'],
-            (string) ($data['db_instance'] ?? ''),
-        ]));
-    }
-
-    private function ensureServerConnectionSchema(): void
-    {
-        if (!$this->hasServerConnectionSchema()) {
-            throw new BadRequestHttpException('servers connection schema is not available.');
-        }
-    }
-
-    private function hasServerConnectionSchema(): bool
-    {
-        return $this->tableExists('servers')
-            && $this->columnExists('tenancies', 'server_id')
-            && $this->columnExists('servers', 'db_name')
-            && $this->columnExists('servers', 'connection_hash');
-    }
-
-    private function tableExists(string $tableName): bool
-    {
-        return (int) $this->connection->fetchOne(
-            'SELECT COUNT(*)
-             FROM information_schema.TABLES
-             WHERE TABLE_SCHEMA = DATABASE()
-               AND TABLE_NAME = ?',
-            [$tableName]
-        ) > 0;
-    }
-
-    private function columnExists(string $tableName, string $columnName): bool
-    {
-        return (int) $this->connection->fetchOne(
-            'SELECT COUNT(*)
-             FROM information_schema.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE()
-               AND TABLE_NAME = ?
-               AND COLUMN_NAME = ?',
-            [$tableName, $columnName]
-        ) > 0;
     }
 
     private function requireDomain(mixed $value): string
@@ -464,13 +334,4 @@ class TenancyRegistryService
         return $status;
     }
 
-    private function getTenancySecret(): string
-    {
-        $secret = (string) ($_ENV['TENANCY_SECRET'] ?? $_SERVER['TENANCY_SECRET'] ?? getenv('TENANCY_SECRET') ?: '');
-        if ($secret === '') {
-            throw new BadRequestHttpException('TENANCY_SECRET is not configured.');
-        }
-
-        return $secret;
-    }
 }
