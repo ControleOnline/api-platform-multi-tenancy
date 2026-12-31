@@ -17,6 +17,7 @@
 
 namespace ControleOnline\Service;
 
+use ControleOnline\Registry\PgTenancyRegistry;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\MySqlPlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
@@ -40,9 +41,12 @@ class DatabaseSwitchService
      * DatabaseSwitchService constructor.
      * @param Connection $connection
      */
-    public function __construct(Connection $connection)
+    public function __construct(Connection $connection, private ?PgTenancyRegistry $pgRegistry = null)
     {
         $this->connection = $connection;
+        if ($this->pgRegistry === null && PgTenancyRegistry::enabled()) {
+            $this->pgRegistry = new PgTenancyRegistry();
+        }
         if (!self::$originalDbParams)
             self::$originalDbParams = $connection->getParams();
     }
@@ -102,6 +106,11 @@ class DatabaseSwitchService
     {
         $this->switchBackToOriginalDatabase();
         $params = $this->connection->getParams();
+        if ($this->usePgRegistry()) {
+            $result = $this->pgRegistry->getDbData((string) $domain);
+
+            return $result ? $this->buildTenantParams($params, $result) : false;
+        }
         $sql = 'SELECT
                 servers.host AS db_host,
                 servers.db_name,
@@ -130,6 +139,16 @@ class DatabaseSwitchService
             return false;
         }
 
+        return $this->buildTenantParams($params, $result);
+    }
+
+    private function usePgRegistry(): bool
+    {
+        return $this->pgRegistry !== null && PgTenancyRegistry::enabled();
+    }
+
+    private function buildTenantParams(array $params, array $result): array
+    {
         $params['platform'] = $this->getPlatform($result['db_driver']);
         $params['host'] = $this->resolveServerHost($result['db_host']);
         $params['port'] = $result['db_port'];
@@ -161,6 +180,9 @@ class DatabaseSwitchService
      */
     public function getAllDomains()
     {
+        if ($this->usePgRegistry()) {
+            return $this->pgRegistry->getAllDomains();
+        }
         $this->switchBackToOriginalDatabase();
         $sql = 'SELECT app_host FROM `tenancies`';
         $statement = $this->connection->executeQuery($sql);
@@ -178,6 +200,9 @@ class DatabaseSwitchService
      */
     public function getAllTenantDomains(): array
     {
+        if ($this->usePgRegistry()) {
+            return $this->pgRegistry->getAllTenantDomains();
+        }
         $this->switchBackToOriginalDatabase();
 
         return $this->connection->executeQuery(
@@ -197,6 +222,9 @@ class DatabaseSwitchService
      */
     public function getServerIdsForDomains(array $domains): array
     {
+        if ($this->usePgRegistry()) {
+            return $this->pgRegistry->getServerIdsForDomains($domains);
+        }
         $this->switchBackToOriginalDatabase();
 
         $rows = $this->connection->executeQuery(
@@ -221,6 +249,9 @@ class DatabaseSwitchService
      */
     public function getTenantConnectionInfo($domain)
     {
+        if ($this->usePgRegistry()) {
+            return $this->pgRegistry->getTenantConnectionInfo((string) $domain);
+        }
         $currentParams = $this->connection->getParams();
         $this->switchBackToOriginalDatabase();
 
