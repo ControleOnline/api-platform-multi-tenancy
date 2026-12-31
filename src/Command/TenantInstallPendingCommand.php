@@ -2,6 +2,8 @@
 
 namespace ControleOnline\Command;
 
+use ControleOnline\Registry\PgRegistryConnection;
+use ControleOnline\Registry\PgTenancyStore;
 use ControleOnline\Service\DatabaseSwitchService;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\DriverException;
@@ -49,9 +51,15 @@ final class TenantInstallPendingCommand extends Command
         private readonly DatabaseSwitchService $databaseSwitchService,
         private readonly LockFactory $lockFactory,
         ?LoggerInterface $logger = null,
+        private ?PgTenancyStore $pgStore = null,
     ) {
         $this->logger = $logger ?? new NullLogger();
         parent::__construct('tenant:install:pending');
+    }
+
+    private function pgStore(): ?PgTenancyStore
+    {
+        return PgRegistryConnection::enabled() ? ($this->pgStore ??= new PgTenancyStore()) : null;
     }
 
     protected function configure(): void
@@ -73,8 +81,10 @@ final class TenantInstallPendingCommand extends Command
 
         try {
             $this->databaseSwitchService->switchBackToOriginalDatabase();
-            $installColumnsReady = $this->ensureInstallColumns($output);
-            $monitorColumnsReady = $this->ensureMonitorColumns($output);
+            // The Postgres schema already has the install and monitor columns: no DDL from here.
+            $onPostgres = $this->pgStore() !== null;
+            $installColumnsReady = $onPostgres || $this->ensureInstallColumns($output);
+            $monitorColumnsReady = $onPostgres || $this->ensureMonitorColumns($output);
 
             if ((bool) $input->getOption('ensure-schema-only')) {
                 $schemaReady = $installColumnsReady && $monitorColumnsReady;
@@ -275,6 +285,10 @@ final class TenantInstallPendingCommand extends Command
      */
     private function findPendingTenants(int $limit, string $domain = ''): array
     {
+        if ($store = $this->pgStore()) {
+            return $store->findPending($limit, $domain);
+        }
+
         $where = [
             '`installation_status` = "pending"',
         ];
@@ -304,6 +318,10 @@ final class TenantInstallPendingCommand extends Command
 
     private function claimTenant(int $id): bool
     {
+        if ($store = $this->pgStore()) {
+            return $store->setStatus($id, 'installing', 'pending');
+        }
+
         return $this->connection->executeStatement(
             'UPDATE `tenancies`
              SET `installation_status` = "installing"
@@ -362,6 +380,12 @@ final class TenantInstallPendingCommand extends Command
 
     private function markInstalled(string $domain): void
     {
+        if ($store = $this->pgStore()) {
+            $store->setStatus((int) $store->findIdByHost($domain), 'installed');
+
+            return;
+        }
+
         $this->connection->executeStatement(
             'UPDATE `tenancies`
              SET `installation_status` = "installed"
@@ -373,6 +397,12 @@ final class TenantInstallPendingCommand extends Command
 
     private function markFailed(string $domain): void
     {
+        if ($store = $this->pgStore()) {
+            $store->setStatus((int) $store->findIdByHost($domain), 'failed');
+
+            return;
+        }
+
         $this->connection->executeStatement(
             'UPDATE `tenancies`
              SET `installation_status` = "failed"

@@ -2,6 +2,7 @@
 
 namespace ControleOnline\Command;
 
+use ControleOnline\Registry\PgTenancyRegistry;
 use ControleOnline\Service\DatabaseSwitchService;
 use ControleOnline\Sso\SsoCentralSink;
 use ControleOnline\Sso\SsoUserInventory;
@@ -66,7 +67,7 @@ final class SsoUsersMigrateCommand extends Command
         $tenants = [];
         $failures = [];
         $this->switcher->switchBackToOriginalDatabase();
-        $servers = $this->connection->fetchAllAssociative(
+        $servers = PgTenancyRegistry::enabled() ? (new PgTenancyRegistry())->getHostsByServer() : $this->connection->fetchAllAssociative(
             'SELECT server_id, GROUP_CONCAT(DISTINCT app_host ORDER BY app_host) AS hosts FROM tenancies WHERE TRIM(COALESCE(app_host, "")) <> "" GROUP BY server_id ORDER BY MIN(id)'
         );
         foreach ($servers as $server) {

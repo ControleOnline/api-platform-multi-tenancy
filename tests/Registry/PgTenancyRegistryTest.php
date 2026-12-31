@@ -2,30 +2,34 @@
 
 namespace ControleOnline\Tests\Registry;
 
+use ControleOnline\Registry\PgRegistryConnection;
 use ControleOnline\Registry\PgTenancyRegistry;
-use PDO;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
+require_once __DIR__ . '/PgRegistryFixture.php';
+
 final class PgTenancyRegistryTest extends TestCase
 {
-    private function seal(string $plain, string $key): string
-    {
-        $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+    use PgRegistryFixture;
 
-        return $nonce . sodium_crypto_secretbox($plain, $nonce, $key);
+    protected function setUp(): void
+    {
+        $this->createRegistry();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->dropRegistry();
     }
 
     public function testDecryptRoundTripAndWrongKey(): void
     {
-        $key = random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
-        $registry = new PgTenancyRegistry(['TENANCY_PG_KEY' => base64_encode($key)]);
+        $sealed = (new PgRegistryConnection($this->registryEnv))->encrypt('s3gredo')->bytes;
+        self::assertSame('s3gredo', (new PgTenancyRegistry($this->registryEnv))->decrypt($sealed));
 
-        $this->assertSame('s3gredo', $registry->decrypt($this->seal('s3gredo', $key)));
-
-        $other = new PgTenancyRegistry(['TENANCY_PG_KEY' => base64_encode(random_bytes(32))]);
         $this->expectException(RuntimeException::class);
-        $other->decrypt($this->seal('s3gredo', $key));
+        (new PgTenancyRegistry(['TENANCY_PG_KEY' => base64_encode(random_bytes(32))]))->decrypt($sealed);
     }
 
     public function testInvalidKeyIsRejected(): void
@@ -34,26 +38,28 @@ final class PgTenancyRegistryTest extends TestCase
         (new PgTenancyRegistry(['TENANCY_PG_KEY' => 'curta']))->decrypt(str_repeat('x', 40));
     }
 
-    public function testQueriesRunAgainstInjectedConnection(): void
+    public function testLookups(): void
     {
-        $pdo = new PDO('sqlite::memory:');
-        $pdo->exec('ATTACH DATABASE \':memory:\' AS public');
-        $pdo->exec('CREATE TABLE public.servers (id INTEGER PRIMARY KEY, host TEXT, db_name TEXT, port INT, "user" TEXT, driver TEXT, db_instance TEXT, password BLOB)');
-        $pdo->exec('CREATE TABLE public.tenancies (id INTEGER PRIMARY KEY, server_id INT, app_host TEXT)');
-        $key = random_bytes(32);
-        $st = $pdo->prepare('INSERT INTO public.servers VALUES (1, "db.local", "erp", 3306, "u", "pdo_mysql", NULL, ?)');
-        $st->bindValue(1, $this->seal('pw', $key), PDO::PARAM_LOB);
-        $st->execute();
-        $pdo->exec('INSERT INTO public.tenancies VALUES (1, 1, "a.example.com"), (2, 1, "b.example.com")');
+        $store = $this->store();
+        $first = $this->addServer($store);
+        $second = $this->addServer($store, 'other.local');
+        $store->create('a.example.com', $first, 'installed');
+        $store->create('b.example.com', $first, 'pending');
+        $store->create('c.example.com', $second, 'installed');
+        $registry = new PgTenancyRegistry($this->registryEnv, $this->pdo);
 
-        $registry = new PgTenancyRegistry(['TENANCY_PG_KEY' => base64_encode($key)], $pdo);
-
-        $this->assertSame(['a.example.com', 'b.example.com'], $registry->getAllDomains());
-        $this->assertSame(['a.example.com' => 1], $registry->getServerIdsForDomains(['a.example.com', 'x']));
-        $this->assertFalse($registry->getDbData('x.example.com'));
-        $data = $registry->getDbData('a.example.com');
-        $this->assertSame('pw', $data['db_password']);
-        $this->assertSame('erp', $data['db_name']);
-        $this->assertSame('db.local', $registry->getTenantConnectionInfo('b.example.com')['db_host']);
+        self::assertSame(['a.example.com', 'b.example.com', 'c.example.com'], $registry->getAllDomains());
+        self::assertSame(['a.example.com', 'c.example.com'], array_column($registry->getAllTenantDomains(), 'app_host'));
+        self::assertSame(['a.example.com' => $first], $registry->getServerIdsForDomains(['A.example.com', 'x']));
+        self::assertSame(['a.example.com,b.example.com', 'c.example.com'], array_column($registry->getHostsByServer(), 'hosts'));
+        self::assertFalse($registry->getDbData('x.example.com'));
+        $data = $registry->getDbData('A.Example.com');
+        self::assertSame(['pw', 'erp', 3306], [$data['db_password'], $data['db_name'], (int) $data['db_port']]);
+        self::assertSame('db.local', $registry->getTenantConnectionInfo('b.example.com')['db_host']);
+        self::assertSame('app', $registry->findServerByDomain('a.example.com')['server_user']);
+        self::assertSame($first, (int) $registry->findTenantByDomain('b.example.com')['server_id']);
+        self::assertNull($registry->findTenantByDomain('x.example.com'));
+        self::assertSame(['a.example.com', 'c.example.com'], array_column($registry->findInstalledTenants(), 'app_host'));
+        self::assertSame(['c.example.com'], array_column($registry->findInstalledTenants($second), 'app_host'));
     }
 }

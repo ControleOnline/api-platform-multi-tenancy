@@ -2,6 +2,8 @@
 
 namespace ControleOnline\Service;
 
+use ControleOnline\Registry\PgRegistryConnection;
+use ControleOnline\Registry\PgTenancyStore;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
@@ -15,14 +17,20 @@ class TenancyServerRegistry
     public function __construct(
         private Connection $connection,
         private DatabaseSwitchService $databaseSwitchService,
+        private ?PgTenancyStore $pgStore = null,
     ) {}
+
+    private function pgStore(): ?PgTenancyStore
+    {
+        return PgRegistryConnection::enabled() ? ($this->pgStore ??= new PgTenancyStore()) : null;
+    }
 
     public function listServers(): array
     {
         $this->databaseSwitchService->switchBackToOriginalDatabase();
         $this->ensureServerConnectionSchema();
 
-        $rows = $this->connection->fetchAllAssociative(
+        $rows = $this->pgStore()?->listServers() ?? $this->connection->fetchAllAssociative(
             'SELECT servers.`id`, servers.`host`, servers.`db_name`, servers.`port`, servers.`user`,
                     servers.`driver`, servers.`db_instance`, COUNT(tenancies.`id`) AS `tenancies`
              FROM `servers`
@@ -56,7 +64,7 @@ class TenancyServerRegistry
         }
 
         $this->ensureServerConnectionSchema();
-        $exists = $this->connection->fetchOne(
+        $exists = $this->pgStore()?->serverExists((int) $raw) ?? $this->connection->fetchOne(
             'SELECT `id` FROM `servers` WHERE `id` = :id LIMIT 1',
             ['id' => (int) $raw],
             ['id' => ParameterType::INTEGER]
@@ -82,6 +90,10 @@ class TenancyServerRegistry
             'port' => $data['db_port'],
             'user' => $data['db_user'],
         ];
+        if ($store = $this->pgStore()) {
+            return $this->findOrCreateInPostgres($store, $params, trim((string) $password));
+        }
+
         $types = [
             'connection_hash' => ParameterType::STRING,
             'driver' => ParameterType::STRING,
@@ -161,6 +173,23 @@ class TenancyServerRegistry
         return (int) $this->connection->lastInsertId();
     }
 
+    private function findOrCreateInPostgres(PgTenancyStore $store, array $server, string $password): int
+    {
+        $existingId = $store->findServerIdByHash($server['connection_hash']);
+        if ($existingId === null) {
+            if ($password === '') {
+                throw new BadRequestHttpException('db_password is required for a new server connection.');
+            }
+
+            return $store->createServer($server, $password);
+        }
+        if ($password !== '') {
+            $store->updateServerPassword($existingId, $password);
+        }
+
+        return $existingId;
+    }
+
     private function buildConnectionHash(array $data): string
     {
         return hash('sha256', implode('|', [
@@ -175,7 +204,7 @@ class TenancyServerRegistry
 
     private function ensureServerConnectionSchema(): void
     {
-        if (!$this->hasServerConnectionSchema()) {
+        if ($this->pgStore() === null && !$this->hasServerConnectionSchema()) {
             throw new BadRequestHttpException('servers connection schema is not available.');
         }
     }
