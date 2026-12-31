@@ -2,6 +2,8 @@
 
 namespace ControleOnline\Service;
 
+use ControleOnline\Registry\PgRegistryConnection;
+use ControleOnline\Registry\PgTenancyStore;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
@@ -15,7 +17,13 @@ class TenancyRegistryService
         private Connection $connection,
         private DatabaseSwitchService $databaseSwitchService,
         private TenancyServerRegistry $servers,
+        private ?PgTenancyStore $pgStore = null,
     ) {}
+
+    private function pgStore(): ?PgTenancyStore
+    {
+        return PgRegistryConnection::enabled() ? ($this->pgStore ??= new PgTenancyStore()) : null;
+    }
 
     public function list(array $filters = []): array
     {
@@ -47,6 +55,10 @@ class TenancyRegistryService
             $types['status'] = ParameterType::STRING;
         }
 
+        if ($store = $this->pgStore()) {
+            return array_map(fn (array $row): array => $this->normalizeRow($row), $store->list($search, $status));
+        }
+
         $sql = $this->buildTenancySelectSql();
 
         if ($where !== []) {
@@ -66,7 +78,8 @@ class TenancyRegistryService
         $this->databaseSwitchService->switchBackToOriginalDatabase();
         $this->ensureInstallColumn();
 
-        $row = $this->connection->fetchAssociative(
+        $store = $this->pgStore();
+        $row = $store ? $store->get($id) : $this->connection->fetchAssociative(
             $this->buildTenancySelectSql() . ' WHERE ' . $this->columnExpression('id') . ' = :id',
             ['id' => $id],
             ['id' => ParameterType::INTEGER]
@@ -86,7 +99,8 @@ class TenancyRegistryService
 
         $serverId = $this->servers->existingServerId($payload);
         $data = $serverId === null ? $this->normalizePayload($payload) : $this->normalizeHostPayload($payload);
-        $existingId = $this->connection->fetchOne(
+        $store = $this->pgStore();
+        $existingId = $store ? $store->findIdByHost($data['app_host']) : $this->connection->fetchOne(
             'SELECT `id` FROM `tenancies` WHERE `app_host` = :app_host LIMIT 1',
             ['app_host' => $data['app_host']],
             ['app_host' => ParameterType::STRING]
@@ -96,6 +110,12 @@ class TenancyRegistryService
             $this->update((int) $existingId, $payload);
 
             return $this->get((int) $existingId);
+        }
+
+        if ($store) {
+            $insert = $this->buildInsertParams($data, $serverId);
+
+            return $this->get($store->create($insert['app_host'], $insert['server_id'], $insert['installation_status']));
         }
 
         $this->connection->executeStatement(
@@ -139,6 +159,12 @@ class TenancyRegistryService
         );
         $types['server_id'] = ParameterType::INTEGER;
 
+        if ($store = $this->pgStore()) {
+            $store->update($id, $params['app_host'], $params['server_id'], $params['installation_status']);
+
+            return $this->get($id);
+        }
+
         $this->connection->executeStatement(
             sprintf(
                 'UPDATE `tenancies` SET %s WHERE `id` = :id',
@@ -156,6 +182,12 @@ class TenancyRegistryService
         $this->databaseSwitchService->switchBackToOriginalDatabase();
         $this->ensureInstallColumn();
 
+        if ($store = $this->pgStore()) {
+            $store->setStatus($id, 'pending');
+
+            return $this->get($id);
+        }
+
         $this->connection->executeStatement(
             'UPDATE `tenancies` SET `installation_status` = "pending" WHERE `id` = :id',
             ['id' => $id],
@@ -167,6 +199,11 @@ class TenancyRegistryService
 
     private function ensureInstallColumn(): void
     {
+        // The Postgres schema (scripts/mysql-to-pgsql/schema.sql) already has every column.
+        if ($this->pgStore()) {
+            return;
+        }
+
         $exists = (int) $this->connection->fetchOne(
             'SELECT COUNT(*)
              FROM information_schema.COLUMNS

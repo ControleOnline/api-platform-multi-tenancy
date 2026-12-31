@@ -5,8 +5,9 @@ services:
         public: true
     ControleOnline\:
         resource: '../../src/*'
-        exclude: '../../src/{DependencyInjection,Entity,Resource,Migrations,Library,Message,Tests,Sso,Kernel.php}'
+        exclude: '../../src/{DependencyInjection,Entity,Resource,Migrations,Library,Message,Tests,Sso,Registry,Kernel.php}'
         # Sso/: plain objects built by SsoUsersMigrateCommand with runtime env (no autowirable args).
+        # Registry/: plain objects built on demand, only with TENANCY_REGISTRY=pgsql.
     ControleOnline\Repository\:
         resource: '../../src/Repository'
         tags: ['doctrine.repository_service']

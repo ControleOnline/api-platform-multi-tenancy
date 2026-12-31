@@ -20,6 +20,21 @@ jobs:
   api-community:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Same major version as the Supabase project; throwaway credentials.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: ci
+          MARIADB_DATABASE: mt
+        ports: ['3306:3306']
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -35,11 +50,15 @@ jobs:
         with:
           php-version: '8.5'
           coverage: none
-          extensions: sodium, pdo_pgsql, curl
+          extensions: sodium, pdo_pgsql, pdo_mysql, curl
           tools: composer:v2
 
       - name: Check PHP syntax
         run: find module/src module/tests -type f -name '*.php' -print0 | xargs -0 -r -n1 php -l
+
+      - name: Registry load from MariaDB to Postgres
+        working-directory: module
+        run: bash tests/Registry/load-roundtrip.sh
 
       - name: Install the reviewed API packages
         working-directory: api
@@ -64,4 +83,7 @@ jobs:
         working-directory: api
         env:
           APP_ENV: test
+          TENANCY_PG_TEST_DSN: pgsql:host=127.0.0.1;port=5432;dbname=postgres
+          TENANCY_PG_TEST_USER: postgres
+          TENANCY_PG_TEST_PASSWORD: ci
         run: vendor/bin/phpunit -c phpunit.xml.dist vendor/controleonline/multi-tenancy/tests

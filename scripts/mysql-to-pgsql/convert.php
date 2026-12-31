@@ -6,17 +6,23 @@
  *   MT_MYSQL_HOST MT_MYSQL_PORT MT_MYSQL_NAME MT_MYSQL_USER MT_MYSQL_PASSWORD   (leitura)
  *   php convert.php [--schema=public] [--reencrypt] [--no-schema] > carga.sql
  *   php convert.php --checksum        # contagens e hash dos dados nao secretos
+ *   php convert.php --checksum=pgsql  # o mesmo hash no Postgres (TENANCY_PG_HOST/PORT/NAME/USER/PASSWORD), para comparar
  *
  * Sem --reencrypt: servers.password recebe um PLACEHOLDER cifrado com chave descartavel
  * (carga de teste, nenhuma senha de cliente sai do servidor).
  * Com --reencrypt: exige TENANCY_SECRET (AES do MySQL) e TENANCY_PG_KEY (base64, 32 bytes);
  * decifra no MySQL com AES_DECRYPT e recifra com sodium secretbox em memoria.
  */
-$opts = getopt('', ['schema::', 'reencrypt', 'no-schema', 'checksum']);
+$opts = getopt('', ['schema::', 'reencrypt', 'no-schema', 'checksum::']);
 $schema = preg_replace('/[^a-z0-9_]/i', '', $opts['schema'] ?? 'public') ?: 'public';
 $env = static fn (string $k, string $d = ''): string => (string) (getenv($k) ?: $d);
 
-$pdo = new PDO(
+$fromPgsql = ($opts['checksum'] ?? null) === 'pgsql';
+$pdo = $fromPgsql ? new PDO(
+    sprintf('pgsql:host=%s;port=%s;dbname=%s;sslmode=%s', $env('TENANCY_PG_HOST'), $env('TENANCY_PG_PORT', '5432'), $env('TENANCY_PG_NAME', 'postgres'), $env('TENANCY_PG_SSLMODE', 'require')),
+    $env('TENANCY_PG_USER'), $env('TENANCY_PG_PASSWORD'),
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => true]
+) : new PDO(
     sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', $env('MT_MYSQL_HOST', '127.0.0.1'), $env('MT_MYSQL_PORT', '3306'), $env('MT_MYSQL_NAME', 'control2_mt')),
     $env('MT_MYSQL_USER'), $env('MT_MYSQL_PASSWORD'),
     [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]
@@ -33,8 +39,20 @@ $secretCols = ['password'];
 if (isset($opts['checksum'])) {
     foreach ($tables as $t => $cols) {
         $plain = array_values(array_diff($cols, $secretCols));
-        $rows = $pdo->query(sprintf('SELECT %s FROM `%s` ORDER BY id', implode(',', array_map(fn ($c) => "`$c`", $plain)), $t))->fetchAll(PDO::FETCH_NUM);
-        $acc = array_map(fn ($r) => implode('|', array_map(fn ($v) => $v === null ? '' : (string) $v, $r)), $rows);
+        $quote = $fromPgsql ? '"' : '`';
+        $rows = $pdo->query(sprintf(
+            'SELECT %s FROM %s ORDER BY id',
+            implode(',', array_map(fn ($c) => $quote . $c . $quote, $plain)),
+            $fromPgsql ? "$schema.$t" : "`$t`"
+        ))->fetchAll(PDO::FETCH_ASSOC);
+        // Booleans and JSON are written differently by each database; hash the same text for both.
+        $text = static fn (string $c, mixed $v): string => match (true) {
+            $v === null => '',
+            in_array($c, $bool, true) => $v ? '1' : '0',
+            $c === 'arguments' => json_encode(json_decode((string) $v, true)),
+            default => rtrim((string) $v),
+        };
+        $acc = array_map(fn ($r) => implode('|', array_map($text, array_keys($r), $r)), $rows);
         printf("%s\t%d\t%s\n", $t, count($rows), md5(implode("\n", $acc)));
     }
     exit(0);
