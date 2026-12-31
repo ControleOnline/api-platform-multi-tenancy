@@ -150,7 +150,7 @@ class DatabaseSwitchService
     private function buildTenantParams(array $params, array $result): array
     {
         $params['platform'] = $this->getPlatform($result['db_driver']);
-        $params['host'] = $result['db_host'];
+        $params['host'] = $this->resolveServerHost($result['db_host']);
         $params['port'] = $result['db_port'];
         $params['dbname'] = $result['db_name'];
         $params['user'] = $result['db_user'];
@@ -158,6 +158,19 @@ class DatabaseSwitchService
         $params['driver'] = $result['db_driver'];
         $params['instancename'] = $result['db_instance'];
         return  $params;
+    }
+
+    /**
+     * The registry stores hosts as seen from the main API, so "localhost" is only right there.
+     * Services on another machine set TENANCY_LOCALHOST_HOST to the real address.
+     */
+    private function resolveServerHost(mixed $host): mixed
+    {
+        $override = trim((string) ($_ENV['TENANCY_LOCALHOST_HOST'] ?? $_SERVER['TENANCY_LOCALHOST_HOST'] ?? ''));
+
+        return $override !== '' && in_array(strtolower(trim((string) $host)), ['localhost', '127.0.0.1', '::1'], true)
+            ? $override
+            : $host;
     }
 
     /**

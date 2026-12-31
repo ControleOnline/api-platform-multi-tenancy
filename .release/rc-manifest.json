@@ -1,14 +1,23 @@
 {
-  "version": "1.0.12",
+  "version": "1.0.17",
   "rc": 1,
-  "branch": "rc/1.0.12-rc.1",
-  "baseMaster": "602fa074c193f382f8124021822c7a0b1abe5f68",
-  "baseTag": "v1.0.11",
+  "branch": "rc/1.0.17-rc.1",
+  "baseMaster": "5fc2f9976cf9507076dab4299d98f5b56f64281c",
+  "baseTag": "v1.0.16-rc.1",
   "tasks": [
-    46
+    1144
   ],
+  "taskRepository": "ControleOnline/api-community",
   "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-multi-tenancy": "4c1571fa0d9f2dce1f25b3c3a1f3afe63763bc7d"
+    "ControleOnline/api-platform-multi-tenancy": "5fc2f9976cf9507076dab4299d98f5b56f64281c"
+  },
+  "composition": {
+    "task-1144": [
+      "eab16bc3da49fe93eb8f566fc0137fd5c628bc58"
+    ]
+  },
+  "validation": {
+    "rc1": "TENANCY_LOCALHOST_HOST: recolocar o MCP no ar usando o registro control2_mt, pedido do solicitante em 30/12. Sem a variável o comportamento não muda. 6 testes novos."
   }
 }
