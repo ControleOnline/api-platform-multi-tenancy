@@ -1,23 +1,23 @@
 {
-  "version": "1.0.16",
+  "version": "1.0.17",
   "rc": 1,
-  "branch": "rc/1.0.16-rc.1",
-  "baseMaster": "d8c5935a5a7cc3e4e8ff6bb94b297aafc7d3b26d",
-  "baseTag": "v1.0.15-rc.1",
+  "branch": "rc/1.0.17-rc.1",
+  "baseMaster": "5fc2f9976cf9507076dab4299d98f5b56f64281c",
+  "baseTag": "v1.0.16-rc.1",
   "tasks": [
-    2442
+    1144
   ],
-  "taskRepository": "ControleOnline/app-community",
+  "taskRepository": "ControleOnline/api-community",
   "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-multi-tenancy": "d8c5935a5a7cc3e4e8ff6bb94b297aafc7d3b26d"
+    "ControleOnline/api-platform-multi-tenancy": "5fc2f9976cf9507076dab4299d98f5b56f64281c"
   },
   "composition": {
-    "task-2442": [
-      "f09dadca78bd4c9ea3065978f4a0dd0a17ed98c7"
+    "task-1144": [
+      "eab16bc3da49fe93eb8f566fc0137fd5c628bc58"
     ]
   },
   "validation": {
-    "rc1": "Kim 30/12 autorizou produção: tenancy em servidor já cadastrado sem reenviar credenciais (On Act). Testes do registry 4/4; falha de boot no check vem do api-community dev (PrintService/WebsocketClient), pré-existente."
+    "rc1": "TENANCY_LOCALHOST_HOST: recolocar o MCP no ar usando o registro control2_mt, pedido do solicitante em 30/12. Sem a variável o comportamento não muda. 6 testes novos."
   }
 }
